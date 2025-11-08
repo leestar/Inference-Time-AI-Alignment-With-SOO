@@ -4,7 +4,8 @@
       "Bash(python3:*)",
       "WebFetch(domain:arxiv.org)",
       "WebSearch",
-      "WebFetch(domain:www.lesswrong.com)"
+      "WebFetch(domain:www.lesswrong.com)",
+      "Bash(chmod:*)"
     ],
     "deny": [],
     "ask": []
