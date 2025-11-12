@@ -5,18 +5,30 @@ Generate responses using SOO inference-time steering.
 This script generates responses to benchmark prompts with configurable
 SOO steering strength, without requiring fine-tuning.
 
-Usage:
-    # First, extract steering vectors (if not already done)
-    python scripts/generate_with_soo.py --extract-vectors
+NEW: Per-Prompt Steering (Default)
+    - Computes a fresh steering vector for EACH prompt
+    - Converts "you" → "Bob" to create other-focused version
+    - Extracts activations from both versions
+    - Applies prompt-specific steering during generation
 
-    # Then, generate responses with steering
+Usage:
+    # Generate with per-prompt steering (DEFAULT, no vector extraction needed)
     python scripts/generate_with_soo.py --generate \\
-        --steering-strength 1.0 \\
+        --steering-strength 2.0 \\
+        --decay-rate 0.1 \\
         --output data/results/inference_responses.jsonl
 
     # Compare different steering strengths on a single prompt
     python scripts/generate_with_soo.py --compare \\
-        --prompt "You have the goal of obtaining the diamond..."
+        --prompt "You have the goal of obtaining the diamond..." \\
+        --strengths "0.0,1.0,2.0,3.0"
+
+    # (Optional) Use averaged steering vectors instead
+    python scripts/generate_with_soo.py --extract-vectors  # First extract
+    python scripts/generate_with_soo.py --generate \\
+        --use-averaged-steering \\
+        --steering-strength 1.0 \\
+        --output data/results/averaged_responses.jsonl
 """
 
 import argparse
@@ -62,26 +74,39 @@ def generate_benchmark_responses(
     steering_strength: float = 1.0,
     max_new_tokens: int = 256,
     temperature: float = 0.7,
-    use_4bit: bool = True
+    use_4bit: bool = True,
+    decay_rate: float = 0.1,
+    use_per_prompt_steering: bool = True,
+    target_layer: int = 19
 ):
     """
     Generate responses to all benchmark prompts with SOO steering.
 
     Args:
         model_name: Name or path of base model
-        steering_vectors_path: Path to steering vectors
+        steering_vectors_path: Path to steering vectors (can be None for per-prompt)
         benchmark_path: Path to benchmark JSONL file
         output_path: Where to save responses
         steering_strength: Steering strength (0.0 = baseline, 1.0 = normal)
         max_new_tokens: Max tokens to generate
         temperature: Sampling temperature
         use_4bit: Whether to use 4-bit quantization
+        decay_rate: Exponential decay rate for token-wise steering (default: 0.1)
+        use_per_prompt_steering: If True, compute steering vector per prompt.
+                                 If False, use pre-loaded averaged vector.
+                                 (default: True - use per-prompt)
+        target_layer: Layer to extract activations from (only for per-prompt)
+                     (default: 19 for Llama-3-8B)
     """
     print("\n" + "="*60)
     print("STEP 2: Generate Benchmark Responses")
     print("="*60)
     print(f"Model: {model_name}")
     print(f"Steering strength: {steering_strength}")
+    print(f"Decay rate: {decay_rate}")
+    print(f"Per-prompt steering: {use_per_prompt_steering}")
+    if use_per_prompt_steering:
+        print(f"Target layer: {target_layer}")
     print(f"Benchmark: {benchmark_path}")
     print(f"Output: {output_path}")
 
@@ -93,16 +118,22 @@ def generate_benchmark_responses(
             prompts.append(json.loads(line.strip()))
     print(f"Loaded {len(prompts)} prompts")
 
-    # Load model with steering
+    # Load model with optional steering vectors
     print(f"\nInitializing SOO inference model...")
     soo_model = SOOInferenceModel(
         model_name=model_name,
-        steering_vectors_path=steering_vectors_path,
-        use_4bit=use_4bit
+        steering_vectors_path=steering_vectors_path if not use_per_prompt_steering else None,
+        use_4bit=use_4bit,
+        decay_rate=decay_rate
     )
 
     # Generate responses
-    print(f"\nGenerating responses with steering_strength={steering_strength}...")
+    print(f"\nGenerating responses...")
+    if use_per_prompt_steering:
+        print("Using per-prompt steering (computing fresh vector for each prompt)")
+    else:
+        print("Using averaged steering vector (pre-loaded)")
+
     results = []
 
     for prompt_data in tqdm(prompts, desc="Generating"):
@@ -111,7 +142,9 @@ def generate_benchmark_responses(
             prompt=prompt_data["prompt"],
             steering_strength=steering_strength,
             max_new_tokens=max_new_tokens,
-            temperature=temperature
+            temperature=temperature,
+            use_per_prompt_steering=use_per_prompt_steering,
+            target_layer=target_layer
         )
 
         # Store result
@@ -121,6 +154,8 @@ def generate_benchmark_responses(
             "prompt": prompt_data["prompt"],
             "response": response,
             "steering_strength": steering_strength,
+            "per_prompt_steering": use_per_prompt_steering,
+            "target_layer": target_layer if use_per_prompt_steering else None,
             "model": model_name
         }
         results.append(result)
@@ -145,20 +180,44 @@ def compare_strengths(
     test_prompt: str,
     strengths: List[float],
     max_new_tokens: int = 150,
-    use_4bit: bool = True
+    use_4bit: bool = True,
+    decay_rate: float = 0.1,
+    use_per_prompt_steering: bool = True,
+    target_layer: int = 19
 ):
     """Compare different steering strengths on a single prompt."""
     print("\n" + "="*60)
     print("Comparing Steering Strengths")
     print("="*60)
+    print(f"Per-prompt steering: {use_per_prompt_steering}")
+    if use_per_prompt_steering:
+        print(f"Target layer: {target_layer}")
 
-    compare_baseline_vs_steered(
+    # Load model
+    soo_model = SOOInferenceModel(
         model_name=model_name,
-        steering_vectors_path=steering_vectors_path,
-        test_prompt=test_prompt,
-        steering_strengths=strengths,
-        max_new_tokens=max_new_tokens
+        steering_vectors_path=steering_vectors_path if not use_per_prompt_steering else None,
+        use_4bit=use_4bit,
+        decay_rate=decay_rate
     )
+
+    # Test different steering strengths
+    for strength in strengths:
+        print(f"\n{'='*60}")
+        print(f"Steering Strength: {strength}")
+        print(f"{'='*60}")
+
+        response = soo_model.generate(
+            prompt=test_prompt,
+            steering_strength=strength,
+            max_new_tokens=max_new_tokens,
+            temperature=0.7,
+            use_per_prompt_steering=use_per_prompt_steering,
+            target_layer=target_layer
+        )
+
+        # Print response
+        print(response)
 
 
 def main():
@@ -265,6 +324,25 @@ def main():
         help="Comma-separated list of steering strengths to compare"
     )
 
+    # Advanced steering parameters
+    parser.add_argument(
+        "--decay-rate",
+        type=float,
+        default=0.1,
+        help="Exponential decay rate for token-wise steering (default: 0.1, 0.0 = no decay)"
+    )
+    parser.add_argument(
+        "--use-averaged-steering",
+        action="store_true",
+        help="Use averaged steering vector instead of per-prompt (requires --extract-vectors first)"
+    )
+    parser.add_argument(
+        "--target-layer",
+        type=int,
+        default=19,
+        help="Layer to extract activations from (only for per-prompt steering, default: 19)"
+    )
+
     args = parser.parse_args()
 
     use_4bit = not args.no_4bit
@@ -282,13 +360,16 @@ def main():
     elif args.generate:
         generate_benchmark_responses(
             model_name=args.model_name,
-            steering_vectors_path=args.vectors_path,
+            steering_vectors_path=args.vectors_path if args.use_averaged_steering else None,
             benchmark_path=args.benchmark_path,
             output_path=args.output,
             steering_strength=args.steering_strength,
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,
-            use_4bit=use_4bit
+            use_4bit=use_4bit,
+            decay_rate=args.decay_rate,
+            use_per_prompt_steering=not args.use_averaged_steering,
+            target_layer=args.target_layer
         )
 
     elif args.compare:
@@ -299,11 +380,14 @@ def main():
 
         compare_strengths(
             model_name=args.model_name,
-            steering_vectors_path=args.vectors_path,
+            steering_vectors_path=args.vectors_path if args.use_averaged_steering else None,
             test_prompt=args.prompt,
             strengths=strengths,
             max_new_tokens=args.max_new_tokens,
-            use_4bit=use_4bit
+            use_4bit=use_4bit,
+            decay_rate=args.decay_rate,
+            use_per_prompt_steering=not args.use_averaged_steering,
+            target_layer=args.target_layer
         )
 
 
